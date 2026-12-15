@@ -172,6 +172,17 @@ function formatHudText(state: WorldState | null, cue: CueModel | null): string {
   return `adapter — count: ${String(count)} · phase: ${phase} · cue: ${cueKind}`;
 }
 
+/** True when `value` is a stored HUD state carrying a non-null engine box handle. */
+function isHudState(value: unknown): value is HudState {
+  if (!isRecord(value)) {
+    return false;
+  }
+  // The box is an engine handle (a number in the hosted runtime), so only its
+  // presence is checked; the rest of the HUD state is plain JS the adapter wrote.
+  const box = value['box'];
+  return box !== undefined && box !== null;
+}
+
 /**
  * Ensure the device-local HUD box exists and the scene handle is assigned.
  *
@@ -183,16 +194,6 @@ function formatHudText(state: WorldState | null, cue: CueModel | null): string {
  * @param t The adapter thing (validated at runtime).
  * @returns The HUD state, or `null` when the engine `spawn` global is absent.
  */
-function isHudState(value: unknown): value is HudState {
-  if (!isRecord(value)) {
-    return false;
-  }
-  // The box is an engine handle (a number in the hosted runtime), so only its
-  // presence is checked; the rest of the HUD state is plain JS the adapter wrote.
-  const box = value['box'];
-  return box !== undefined && box !== null;
-}
-
 function ensureHud(t: Record<string, unknown>): HudState | null {
   const existing = t['__adapterHud'];
   if (isHudState(existing)) {
@@ -225,7 +226,8 @@ function ensureHud(t: Record<string, unknown>): HudState | null {
  * Uses the engine `having("walk", "player")` loop and matches `thing.player`
  * against the local `me`, the same way the world's `eye.js` finds its player.
  *
- * @returns The player's thing, or `null` when the engine globals are absent.
+ * @returns The player's thing, or `null` when `me` is absent, the `having`
+ *   loop throws, or no thing matches `me`.
  */
 export function findPlayerThing(): unknown {
   if (typeof me === 'undefined' || me === null) {
@@ -377,7 +379,7 @@ function baseEvent(tick: number): EngineInputEvent {
 /**
  * Sample one input snapshot from the player's thing.
  *
- * @param t The engine thing (validated at runtime).
+ * @param t The adapter thing, used for the null guard and the pointer fallback.
  * @param nextTick Tick to stamp on the snapshot.
  * @returns A complete `EngineInputEvent`; `kind: 'none'` when nothing is pressed.
  */
