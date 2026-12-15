@@ -169,7 +169,7 @@ function formatHudText(state: WorldState | null, cue: CueModel | null): string {
   const count = state?.counters['count'] ?? 0;
   const phase = state?.phase ?? 'active';
   const cueKind = cue?.kind ?? 'no-change';
-  return `Unwritten adapter — count: ${String(count)} · phase: ${phase} · cue: ${cueKind}`;
+  return `adapter — count: ${String(count)} · phase: ${phase} · cue: ${cueKind}`;
 }
 
 /**
@@ -183,10 +183,20 @@ function formatHudText(state: WorldState | null, cue: CueModel | null): string {
  * @param t The adapter thing (validated at runtime).
  * @returns The HUD state, or `null` when the engine `spawn` global is absent.
  */
+function isHudState(value: unknown): value is HudState {
+  if (!isRecord(value)) {
+    return false;
+  }
+  // The box is an engine handle (a number in the hosted runtime), so only its
+  // presence is checked; the rest of the HUD state is plain JS the adapter wrote.
+  const box = value['box'];
+  return box !== undefined && box !== null;
+}
+
 function ensureHud(t: Record<string, unknown>): HudState | null {
   const existing = t['__adapterHud'];
-  if (existing !== undefined && existing !== null) {
-    return existing as unknown as HudState;
+  if (isHudState(existing)) {
+    return existing;
   }
   if (typeof spawn !== 'function') {
     return null;
@@ -219,22 +229,48 @@ function ensureHud(t: Record<string, unknown>): HudState | null {
  */
 export function findPlayerThing(): unknown {
   if (typeof me === 'undefined' || me === null) {
+    adapterLog.warn('player lookup skipped: engine me global is absent');
     return null;
   }
   // `having(...)` is an engine loop form, not a callable value in the hosted
-  // runtime (`typeof having` is `undefined` there). In Node it is either absent
-  // (ReferenceError) or installed on globalThis by tests, so the loop is wrapped
-  // in try/catch and the engine's own `for (const t of having(...))` shape is used.
+  // runtime (`typeof having` is `undefined` there), so it must never be guarded
+  // with `typeof having === 'function'` (a hosted probe showed that guard skips
+  // the loop and returns null). The engine rewrites the `for ... of having(...)`
+  // loop itself, including inside a helper function and inside try/catch (hosted
+  // probe: helper findPlayer found typeof=number, helper findPlayerTry found
+  // typeof=number). In Node the loop throws ReferenceError when `having` is not
+  // installed, so the loop is wrapped in try/catch and the failure is logged.
   try {
     for (const thing of having('walk', 'player')) {
       if ((thing as { player?: unknown }).player === me) {
         return thing;
       }
     }
-  } catch {
+  } catch (error: unknown) {
+    adapterLog.warn('player lookup failed: having loop threw', { error: String(error) });
     return null;
   }
+  adapterLog.warn('player lookup found no thing matching me');
   return null;
+}
+
+/** True when an engine handle or field is absent (`undefined` or `null`). */
+function isAbsent(value: unknown): boolean {
+  return value === undefined || value === null;
+}
+
+/**
+ * Read the finite `forward` value from a `walk.move` handle.
+ *
+ * @param move The `walk.move` handle (validated at runtime).
+ * @returns The finite forward value, or `null` when absent or non-finite.
+ */
+function readForward(move: unknown): number | null {
+  if (isAbsent(move)) {
+    return null;
+  }
+  const forward: unknown = (move as { forward?: unknown }).forward;
+  return typeof forward === 'number' && Number.isFinite(forward) ? forward : null;
 }
 
 /**
@@ -243,11 +279,6 @@ export function findPlayerThing(): unknown {
  * @param playerThing The player's thing (validated at runtime).
  * @returns The finite `walk.move.forward` value, or `null` when absent.
  */
-/** True when an engine handle or field is absent (`undefined` or `null`). */
-function isAbsent(value: unknown): boolean {
-  return value === undefined || value === null;
-}
-
 function readPlayerForward(playerThing: unknown): number | null {
   if (isAbsent(playerThing)) {
     return null;
@@ -257,12 +288,7 @@ function readPlayerForward(playerThing: unknown): number | null {
   if (isAbsent(walk)) {
     return null;
   }
-  const move: unknown = (walk as { move?: unknown }).move;
-  if (isAbsent(move)) {
-    return null;
-  }
-  const forward: unknown = (move as { forward?: unknown }).forward;
-  return typeof forward === 'number' && Number.isFinite(forward) ? forward : null;
+  return readForward((walk as { move?: unknown }).move);
 }
 
 /**
@@ -309,21 +335,18 @@ function samplePlayerThing(
   }
 
   const move: unknown = walkFields['move'];
-  if (!isAbsent(move)) {
-    const moveFields = move as { forward?: unknown; right?: unknown };
-    const forward = moveFields.forward;
-    if (typeof forward === 'number' && Number.isFinite(forward)) {
-      if (forward >= STICK_THRESHOLD && prevForward < STICK_THRESHOLD) {
-        const right = moveFields.right;
-        return {
-          ...base,
-          kind: 'stick',
-          forward,
-          right: typeof right === 'number' && Number.isFinite(right) ? right : 0,
-        };
-      }
-      return base;
+  const forward = readForward(move);
+  if (forward !== null) {
+    if (forward >= STICK_THRESHOLD && prevForward < STICK_THRESHOLD) {
+      const right = (move as { right?: unknown }).right;
+      return {
+        ...base,
+        kind: 'stick',
+        forward,
+        right: typeof right === 'number' && Number.isFinite(right) ? right : 0,
+      };
     }
+    return base;
   }
 
   const slow: unknown = walkFields['slow'];
@@ -368,64 +391,14 @@ export function sampleInputEvent(
   if (t === undefined || t === null) {
     return base;
   }
-  // Engine things are opaque handles (a number in the hosted runtime), so the
-  // adapter reads their fields by direct property access and truthiness, never
-  // through `isRecord` (which is only for plain JS values the adapter stored).
-  const thing = t as Record<string, unknown>;
-
-  const button: unknown = thing['button'];
-  if (!isAbsent(button)) {
-    const buttonFields = button as { pressed?: unknown; held?: unknown; label?: unknown };
-    if (Boolean(buttonFields.pressed)) {
-      return {
-        ...base,
-        kind: 'button',
-        label: typeof buttonFields.label === 'string' ? buttonFields.label : '',
-        pressed: true,
-        held: Boolean(buttonFields.held),
-        released: false,
-      };
-    }
-  }
-
-  const box: unknown = thing['__adapterBox'];
-  if (!isAbsent(box)) {
-    const press: unknown = (box as { press?: unknown }).press;
-    if (!isAbsent(press) && Boolean((press as { pressed?: unknown }).pressed)) {
-      return { ...base, kind: 'box-press', label: 'increment', pressed: true };
-    }
-  }
-
-  const stick: unknown = thing['stick'];
-  if (!isAbsent(stick)) {
-    const stickFields = stick as { forward?: unknown; right?: unknown };
-    const forward = stickFields.forward;
-    if (typeof forward === 'number' && Number.isFinite(forward)) {
-      const right = stickFields.right;
-      return {
-        ...base,
-        kind: 'stick',
-        forward,
-        right: typeof right === 'number' && Number.isFinite(right) ? right : 0,
-      };
-    }
-  }
-
-  const aim: unknown = thing['aim'];
-  if (!isAbsent(aim)) {
-    const aimFields = aim as { turn?: unknown; tilt?: unknown };
-    const turn = aimFields.turn;
-    const tilt = aimFields.tilt;
-    if (typeof turn === 'number' || typeof tilt === 'number') {
-      return {
-        ...base,
-        kind: 'aim',
-        turn: typeof turn === 'number' && Number.isFinite(turn) ? turn : null,
-        tilt: typeof tilt === 'number' && Number.isFinite(tilt) ? tilt : null,
-      };
-    }
-  }
-
+  // IMPLEMENTATION DECISION: the hosted input authority is the player's thing
+  // (`walk.move` stick, `walk.jump` button), sampled by `samplePlayerThing`.
+  // The legacy adapter-thing branches (`thing['button']`, `thing['stick']`,
+  // `thing['aim']`, `thing['__adapterBox']`) were removed: the adapter thing's
+  // schema is `{ active: 'bool' }` with no such fields, so those branches were
+  // dead hosted paths that made the hosted input path ambiguous (review
+  // RF-09256a71ad626740b03e). The `t` parameter is kept for the pointer fallback
+  // and the null guard; no test depended on the removed branches.
   const playerEvent = samplePlayerThing(playerThing, base, prevForward ?? 0);
   if (playerEvent !== null) {
     return playerEvent;
@@ -498,7 +471,18 @@ export function step(t: unknown, dt: unknown): void {
   let store: SessionStore = isSessionStore(stored) ? stored : createSessionStore(roomKey);
 
   if (store.roomKey !== roomKey) {
-    store = restartRoom(store, roomKey);
+    if (store.roomKey === '' && roomKey !== '') {
+      // IMPLEMENTATION DECISION: the engine reports `room.name` as '' until the
+      // first step, so a store created on that step carries an unsettled room
+      // key. Adopt the settled name without restarting sessions; otherwise the
+      // first-step increment is discarded when the name arrives (review LOW a).
+      // Alternatives: restart on every room-key change (rejected: discards the
+      // first-step increment); ignore room changes (rejected: loses the
+      // restart-on-real-room-change semantics).
+      store = { ...store, roomKey };
+    } else {
+      store = restartRoom(store, roomKey);
+    }
   }
 
   const key = sessionKey(identity);
