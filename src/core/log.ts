@@ -1,15 +1,20 @@
 /**
- * Logging seam over `loglevel`.
+ * Logging seam over the console.
  *
  * `createLogger(scope, options?)` returns a scoped logger with four levels
  * (`debug`, `info`, `warn`, `error`). The wrapper performs level filtering,
  * redacts credential-named fields and guards every emit so a throwing sink can
  * never throw into game code.
  *
- * `loglevel` is the only third-party import in `src/core`; no Node API is used.
+ * IMPLEMENTATION DECISION: the seam is self-contained (no third-party import).
+ * Rationale: the delivered runtime is copied into a Spawn world folder that has
+ * no `node_modules`, so a bare `import ... from 'loglevel'` fails to resolve in
+ * the hosted world and the adapter module never loads. Alternatives: vendor
+ * loglevel into the world (rejected: adds a third-party file to the allowlisted
+ * runtime and duplicates a dependency); keep loglevel and add a bundler
+ * (rejected: extra toolchain for one import). The console is the browser/Node
+ * standard sink and needs no dependency.
  */
-
-import log from 'loglevel';
 
 import { LOG_LEVEL } from './config.js';
 
@@ -51,9 +56,6 @@ const CREDENTIAL_FRAGMENTS = ['password', 'secret', 'token', 'authorization', 'a
 /** Replacement value for redacted fields. */
 const REDACTED = '[redacted]';
 
-/** The `loglevel` logger type, derived from the installed package API. */
-type LogLevelLogger = ReturnType<typeof log.getLogger>;
-
 /**
  * Return a new fields record with credential-named values redacted.
  *
@@ -74,19 +76,38 @@ function sanitizeFields(fields: Record<string, unknown> | undefined): Record<str
 }
 
 /**
+ * Emit one line to the console at the matching level.
+ *
+ * @param level Level name; selects the console method.
+ * @param message Message text.
+ * @param fields Sanitized fields, or an empty record.
+ */
+function consoleSink(level: LogLevelName, message: string, fields: Record<string, unknown>): void {
+  const method =
+    level === 'debug'
+      ? console.debug
+      : level === 'info'
+        ? console.info
+        : level === 'warn'
+          ? console.warn
+          : console.error;
+  if (Object.keys(fields).length > 0) {
+    method(message, fields);
+  } else {
+    method(message);
+  }
+}
+
+/**
  * Create a scoped logger.
  *
- * @param scope Logger name passed to `loglevel` (e.g. `"core"`).
+ * @param scope Logger name (e.g. `"core"`).
  * @param options Optional level override and custom sink.
  * @returns A logger whose methods never throw.
  */
 export function createLogger(scope: string, options?: LoggerOptions): Logger {
   const requestedLevel: LogLevelName = options?.level ?? LOG_LEVEL;
-  const sink: LogSink | undefined = options?.sink;
-
-  const baseLogger: LogLevelLogger = log.getLogger(scope);
-  // Persistence is disabled so no browser-storage write occurs.
-  baseLogger.setLevel(requestedLevel, false);
+  const sink: LogSink = options?.sink ?? consoleSink;
 
   // Once a sink fails it is disabled: later emits return without calling it.
   let failed = false;
@@ -100,17 +121,11 @@ export function createLogger(scope: string, options?: LoggerOptions): Logger {
     }
     const safeFields = sanitizeFields(fields);
     try {
-      if (sink !== undefined) {
-        sink(level, message, safeFields);
-      } else if (Object.keys(safeFields).length > 0) {
-        baseLogger[level](message, safeFields);
-      } else {
-        baseLogger[level](message);
-      }
+      sink(level, message, safeFields);
     } catch {
       failed = true;
       try {
-        baseLogger.warn(`[${scope}] log sink failed while emitting '${level}'`);
+        console.warn(`[${scope}] log sink failed while emitting '${level}'`);
       } catch {
         // A second failure is swallowed: logging must never throw into game code.
       }
