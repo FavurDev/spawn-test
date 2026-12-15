@@ -29,3 +29,17 @@ Add `--prepare` to create or verify the separate Spawn checkout. The check leave
 | Spawn world checkout | Tested runtime files, assets and required world configuration | After each accepted playable change |
 
 GitHub is public. Keep login material, world settings, private test captures and player information out of its history. A push to the Spawn world’s `main` branch updates the development copy. Public release is a separate decision.
+
+## Build and verify
+
+The project is strict TypeScript built with `tsc` and tested with Vitest; Node 24 and npm are required.
+
+- `npm ci` — install the locked dependencies
+- `npm run typecheck` — strict type check, no emit
+- `npm run lint` — type-aware lint, determinism and import-direction rules
+- `npm run build` — emit ESM runtime files to `dist/`
+- `npm test` — headless Vitest run
+- `npm run format` — Prettier over the project files
+- `npm run check` — typecheck, lint, build and test in one headless pass
+
+The source-to-world mapping (which `src/` path emits to which `dist/` file and which world-checkout destination) is the Build Pipeline table in `docs/phase-1-architecture.md`; only `dist/**` and `assets/**` cross into the world checkout.
