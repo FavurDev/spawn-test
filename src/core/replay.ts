@@ -183,14 +183,7 @@ function validateFixture(fixture: unknown): void {
   validateTrace(fixture['trace']);
 }
 
-/**
- * Produce a defensive copy of the trace so `ReplayResult.trace` cannot alias
- * the fixture. A malformed (non-object) action is copied by value rather than
- * dereferenced, so this never throws on a trace `validateTrace` accepted.
- *
- * @param trace Validated trace to copy.
- * @returns A fresh trace whose events and actions are new objects.
- */
+/** Return a shallow copy of an action, tolerating a non-object value. */
 function copyAction(action: Action): Action {
   const raw: unknown = action;
   if (!isRecord(raw)) {
@@ -199,6 +192,14 @@ function copyAction(action: Action): Action {
   return { kind: action.kind, target: action.target, value: action.value };
 }
 
+/**
+ * Produce a defensive copy of the trace so `ReplayResult.trace` cannot alias
+ * the fixture. A malformed (non-object) action is copied by value rather than
+ * dereferenced, so this never throws on a trace `validateTrace` accepted.
+ *
+ * @param trace Validated trace to copy.
+ * @returns A fresh trace whose events and actions are new objects.
+ */
 function copyTrace(trace: InputTrace): InputTrace {
   const copied: InputEvent[] = [];
   for (const event of trace) {
