@@ -106,3 +106,23 @@ describe('seed replay: fixture shape (S-3..S-4)', () => {
     expect(notes).toContain('intensity');
   });
 });
+
+describe('seed replay: adapter pipeline (S-5)', () => {
+  it('S-5: seed-001 replayed through ACTIVE_PIPELINE matches the fixture\'s expected outcome', () => {
+    // Arrange
+    const fixture = loadSeedFixture();
+
+    // Act
+    const result = runCandidateAReplay(fixture, ACTIVE_PIPELINE);
+
+    // Assert
+    expect(result.fixtureId).toBe('seed-001');
+    expect(result.divergedAtTick).toBeNull();
+    expect(compareOutcomes(fixture.expected, result.outcome).equal).toBe(true);
+    expect(result.outcome.phase).toBe('active');
+    expect(result.outcome.tick).toBe(4);
+    expect(result.outcome.counters['count']).toBe(4);
+    expect(result.outcome.flags).toEqual({});
+    expect(result.outcome.entityDigest).toBe('811c9dc5');
+  });
+});

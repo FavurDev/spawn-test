@@ -13,14 +13,16 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CoreInvariantError, createLogger } from '../../src/core/index.js';
 import type { LogLevelName, LogSink } from '../../src/core/index.js';
 import type { CueModel } from '../../src/presentation/cues.js';
 import type { ScenePort } from '../../src/presentation/scene-port.js';
-import { NEUTRAL_SYSTEM, createPipeline } from '../../src/systems/index.js';
+import { ACTIVE_PIPELINE, NEUTRAL_SYSTEM, createPipeline } from '../../src/systems/index.js';
 import type { Pipeline } from '../../src/systems/index.js';
+import { CANDIDATE_A_START_SEED } from '../../src/systems/candidate-a/constants.js';
+import { step } from '../../src/spawn/entry.js';
 import { translateInput } from '../../src/spawn/input.js';
 import type { EngineInputEvent } from '../../src/spawn/input.js';
 import {
@@ -175,6 +177,70 @@ function readSpawnSources(): { name: string; text: string }[] {
 function stripComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
 }
+
+/** Engine globals installed for one entry-module test. */
+interface EngineGlobals {
+  having?: unknown;
+  me?: unknown;
+  room?: unknown;
+  spawn?: unknown;
+  pointer?: unknown;
+}
+
+/** Install the given engine globals on `globalThis`. */
+function installGlobals(globals: EngineGlobals): void {
+  const target = globalThis as unknown as Record<string, unknown>;
+  for (const [name, value] of Object.entries(globals)) {
+    target[name] = value;
+  }
+}
+
+/** Remove every engine global this suite may have installed. */
+function clearGlobals(): void {
+  const target = globalThis as unknown as Record<string, unknown>;
+  Reflect.deleteProperty(target, 'having');
+  Reflect.deleteProperty(target, 'me');
+  Reflect.deleteProperty(target, 'room');
+  Reflect.deleteProperty(target, 'spawn');
+  Reflect.deleteProperty(target, 'pointer');
+}
+
+/** Build a player thing carrying the world's real control fields. */
+function makePlayerThing(overrides: {
+  forward?: number;
+  right?: number;
+  jumpPressed?: boolean;
+  slowPressed?: boolean;
+}): Record<string, unknown> {
+  return {
+    player: 'me-1',
+    walk: {
+      move: { forward: overrides.forward ?? 0, right: overrides.right ?? 0 },
+      jump: { pressed: overrides.jumpPressed ?? false, held: false, released: false },
+      slow: { pressed: overrides.slowPressed ?? false, held: false, released: false },
+    },
+  };
+}
+
+/** Build a fake HUD box recording the text assigned to it. */
+function makeBox(): { text: string } {
+  return { text: '' };
+}
+
+/** Read the session stored on the adapter thing for the given session key. */
+function readAdapterSession(adapterThing: Record<string, unknown>, key: string): SessionState {
+  const store = adapterThing['__adapter'] as SessionStore | undefined;
+  const session = store?.sessions[key];
+  if (session === undefined) {
+    throw new Error(`Expected a session for key '${key}'`);
+  }
+  return session;
+}
+
+afterEach(() => {
+  clearGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('spawn adapter: translation case (AC-1)', () => {
   it('a recognized button snapshot through advanceSession produces the expected Action and advances the core', () => {
@@ -384,5 +450,108 @@ describe('spawn adapter: boundary-guard case (AC-7, AC-8)', () => {
         expect(pattern.test(source.code), `${source.name} must not encode ${token}`).toBe(false);
       }
     }
+  });
+});
+
+describe('spawn adapter: wired pipeline and seed starting condition (Sprint 3 Task 1)', () => {
+  it('T-1: step creates a fresh session with seed 7', () => {
+    // Arrange
+    installGlobals({ me: { name: 'alice', guest: false }, room: { name: 'room-1' } });
+    const adapterThing: Record<string, unknown> = {};
+
+    // Act
+    step(adapterThing, 0.016);
+
+    // Assert
+    const session = readAdapterSession(adapterThing, sessionKey({ name: 'alice', guest: false }));
+    expect(session.seed).toBe(7);
+    expect(session.seed).toBe(CANDIDATE_A_START_SEED);
+    expect(session.state.seed).toBe(7);
+    expect(session.state.tick).toBe(0);
+  });
+
+  it('T-2: step with a real increment input advances through the active pipeline and changes the counter', () => {
+    // Arrange
+    const me = { name: 'alice', guest: false };
+    const playerThing = makePlayerThing({ jumpPressed: true });
+    playerThing['player'] = me;
+    const box = makeBox();
+    installGlobals({
+      me,
+      room: { name: 'room-1' },
+      having: () => [playerThing],
+      spawn: () => box,
+    });
+    const activeSpy = vi.spyOn(ACTIVE_PIPELINE, 'applySystems');
+    const adapterThing: Record<string, unknown> = {};
+
+    // Act
+    step(adapterThing, 0.016);
+
+    // Assert
+    const session = readAdapterSession(adapterThing, sessionKey(me));
+    expect(session.seed).toBe(7);
+    expect(session.state.counters['count']).toBe(1);
+    expect(session.state.tick).toBe(1);
+    expect(activeSpy).toHaveBeenCalledTimes(1);
+    expect(box.text).toContain('count: 1');
+  });
+
+  it('T-3: step with a real input uses the active pipeline and never the neutral module', () => {
+    // Arrange
+    const me = { name: 'alice', guest: false };
+    const playerThing = makePlayerThing({ forward: 1 });
+    playerThing['player'] = me;
+    const box = makeBox();
+    installGlobals({
+      me,
+      room: { name: 'room-1' },
+      having: () => [playerThing],
+      spawn: () => box,
+    });
+    const activeSpy = vi.spyOn(ACTIVE_PIPELINE, 'applySystems');
+    const neutralSpy = vi.spyOn(NEUTRAL_SYSTEM, 'apply');
+    const adapterThing: Record<string, unknown> = {};
+
+    // Act
+    step(adapterThing, 0.016);
+
+    // Assert
+    expect(activeSpy).toHaveBeenCalledTimes(1);
+    expect(neutralSpy).not.toHaveBeenCalled();
+    const session = readAdapterSession(adapterThing, sessionKey(me));
+    expect(session.state.counters['count']).toBe(1);
+  });
+
+  it('T-4: entry source references the active pipeline and the seed constant, and no neutral pipeline', () => {
+    // Arrange
+    const text = readFileSync(join(SPAWN_DIR, 'entry.ts'), 'utf8');
+    const code = stripComments(text);
+
+    // Act + Assert
+    expect(code).toContain('ACTIVE_PIPELINE');
+    expect(code).toContain('CANDIDATE_A_START_SEED');
+    expect(code).not.toContain('NEUTRAL_SYSTEM');
+    expect(code).not.toContain('createPipeline');
+    expect(code).not.toContain('DEFAULT_SEED');
+  });
+
+  it('T-5: a new identity receives a fresh session with seed 7', () => {
+    // Arrange
+    installGlobals({ me: { name: 'alice', guest: false }, room: { name: 'room-1' } });
+    const adapterThing: Record<string, unknown> = {};
+    step(adapterThing, 0.016);
+    installGlobals({ me: { name: 'bob', guest: false }, room: { name: 'room-1' } });
+
+    // Act
+    step(adapterThing, 0.016);
+
+    // Assert
+    const bobSession = readAdapterSession(adapterThing, sessionKey({ name: 'bob', guest: false }));
+    expect(bobSession.seed).toBe(CANDIDATE_A_START_SEED);
+    expect(bobSession.seed).toBe(7);
+    // A new identity resolves to a new session key, so getOrCreateSession creates a fresh
+    // session with attemptId = store.attemptId (0); restartSession is not reached.
+    expect(bobSession.attemptId).toBe(0);
   });
 });

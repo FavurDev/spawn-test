@@ -16,11 +16,12 @@
  * (WORKBENCH.md: property name is the file path without `.js`).
  */
 
-import { DEFAULT_SEED, createLogger } from '../core/index.js';
+import { createLogger } from '../core/index.js';
 import type { Logger, WorldState } from '../core/index.js';
 import type { CueModel } from '../presentation/cues.js';
-import { NEUTRAL_SYSTEM, createPipeline } from '../systems/index.js';
+import { ACTIVE_PIPELINE } from '../systems/index.js';
 import type { Pipeline } from '../systems/index.js';
+import { CANDIDATE_A_START_SEED } from '../systems/candidate-a/constants.js';
 import { STICK_THRESHOLD } from './input.js';
 import { isRecord } from './session.js';
 import {
@@ -52,8 +53,11 @@ const SCENE_GENERATION = 1;
 /** Adapter logger (stateless; no per-attempt data). */
 const adapterLog: Logger = createLogger('spawn');
 
-/** Fixed, engine-free system pipeline. */
-const pipeline: Pipeline = createPipeline([NEUTRAL_SYSTEM]);
+/**
+ * Active candidate pipeline (ACTIVE_PIPELINE from src/systems/index.ts): the
+ * selected candidate's fixed module set, shared as one object instance.
+ */
+const pipeline: Pipeline = ACTIVE_PIPELINE;
 
 /**
  * Device-local scene handle reference, replaced from the thing each step.
@@ -488,7 +492,7 @@ export function step(t: unknown, dt: unknown): void {
   }
 
   const key = sessionKey(identity);
-  const lookup = getOrCreateSession(store, key, DEFAULT_SEED, identity);
+  const lookup = getOrCreateSession(store, key, CANDIDATE_A_START_SEED, identity);
   store = lookup.store;
   let session = lookup.session;
 
@@ -496,7 +500,7 @@ export function step(t: unknown, dt: unknown): void {
     session.hostIdentity.name !== identity.name ||
     session.hostIdentity.guest !== identity.guest
   ) {
-    store = restartSession(store, key, DEFAULT_SEED, identity);
+    store = restartSession(store, key, CANDIDATE_A_START_SEED, identity);
     const restarted = readSession(store, key);
     if (restarted === undefined) {
       return;
