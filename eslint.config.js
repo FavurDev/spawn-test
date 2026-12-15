@@ -10,10 +10,12 @@ export default tseslint.config(
   // BLOCK 2 — STRICT TYPE-CHECKED RULES
   ...tseslint.configs.strictTypeChecked,
 
-  // BLOCK 2b — JS CONFIG FILES: type-aware rules need type information, which
-  // eslint.config.js (plain .js) does not have. Disable type-checked rules for JS.
+  // BLOCK 2b — JS CONFIG FILES AND DECLARATION FILES: type-aware rules need type
+  // information, which eslint.config.js (plain .js), scripts/deliver.mjs and
+  // scripts/deliver.d.mts (outside the tsconfig.json include) do not have.
+  // Disable type-checked rules for these files.
   {
-    files: ['**/*.js'],
+    files: ['**/*.js', '**/*.mjs', '**/*.d.mts'],
     ...tseslint.configs.disableTypeChecked,
   },
 
