@@ -9,11 +9,13 @@
  * throws aborts the tick: the failing module id is logged once at warn level
  * through `ctx.log` and the original pre-tick state reference is returned.
  *
- * This module imports only types from the core barrel; it reads no ambient
+ * This module imports only types from the core barrel plus the selected
+ * candidate's system module (`./candidate-a/system.js`); it reads no ambient
  * time, randomness or scheduling (ESLint BLOCK 4 applies to `src/systems/**`).
  */
 
 import type { DeterministicContext, WorldState } from '../core/index.js';
+import { candidateASystem } from './candidate-a/system.js';
 
 /**
  * Thrown when two modules in one pipeline declare the same `order` value
@@ -129,6 +131,29 @@ export function createPipeline(modules: readonly SystemModule[]): Pipeline {
 
   return { modules: sorted, applySystems };
 }
+
+/**
+ * Build-time selection constant naming the candidate chosen by the locked
+ * blind ruling (ruling preference label B; revealed key maps label B to
+ * `candidate-a`).
+ *
+ * IMPLEMENTATION DECISION: the selection is a build-time constant, not a
+ * runtime toggle (ADR-008). Rationale: the active pipeline must be fixed at
+ * module evaluation with no parameter, environment read or play-surface
+ * switch. Alternatives: a factory or environment lookup (rejected: would
+ * expose a runtime switch between candidates).
+ */
+export const ACTIVE_CANDIDATE_ID = 'candidate-a' as const;
+
+/**
+ * The active ordered pipeline: the selected candidate's single module set.
+ *
+ * Built once at module evaluation from `candidateASystem` (id `candidate-a`,
+ * order 100). The losing candidate's module is deliberately absent from this
+ * pipeline while its module set, fixture and review record remain in the
+ * repository. `NEUTRAL_SYSTEM` is not part of the active pipeline.
+ */
+export const ACTIVE_PIPELINE: Pipeline = createPipeline([candidateASystem]);
 
 /**
  * Design-neutral module: a pure transition that returns a new `WorldState`
