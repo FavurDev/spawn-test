@@ -14,7 +14,8 @@
     "test": "vitest run",
     "lint": "eslint .",
     "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"tests/**/*.ts\" \"scripts/**/*.mjs\" \"*.ts\" \"*.js\" \"package.json\" \"tsconfig*.json\" \".prettierrc\"",
-    "check": "npm run typecheck && npm run lint && npm run build && npm test"
+    "check": "npm run typecheck && npm run lint && npm run build && npm test",
+    "demo": "npm run build && node scripts/showcase.mjs"
   },
   "dependencies": {
     "loglevel": "^1.9.2",
