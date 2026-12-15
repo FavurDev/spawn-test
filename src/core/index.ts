@@ -43,3 +43,18 @@ export {
   normalize,
   step,
 } from './rules.js';
+
+export {
+  ReplayFormatError,
+  compareOutcomes,
+  divergedAtTick,
+  runReplay,
+} from './replay.js';
+export type {
+  InputEvent,
+  InputTrace,
+  OutcomeComparison,
+  ReplayFixture,
+  ReplayResult,
+  StartCondition,
+} from './replay.js';
