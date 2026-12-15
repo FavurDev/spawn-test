@@ -11,6 +11,7 @@ export const LABELS: readonly string[];
 export const REVIEWS_DIR: string;
 export const KEY_FILE_NAME: string;
 export const DIGEST_FILE_NAME: string;
+export const SEALED_KEY_FORMAT: string;
 export const NONCE_BYTES: number;
 export const NONCE_PATTERN: RegExp;
 export const EXIT_OK: number;
@@ -26,6 +27,11 @@ export interface SealedKey {
   labelB: string;
   sealedAtUtc: string;
   nonce: string;
+}
+
+export interface SealedKeyEnvelope {
+  format: string;
+  sealed: string;
 }
 
 export interface LabelAssignment {
@@ -56,6 +62,8 @@ export function computeSha256(data: string | Uint8Array): string;
 export function drawLabelAssignment(draw: number): LabelAssignment;
 export function buildKey(options?: SealOptions): SealedKey;
 export function validateKey(value: unknown): boolean;
+export function encodeSealedKey(key: SealedKey): SealedKeyEnvelope;
+export function decodeSealedKey(value: unknown): SealedKey;
 export function sealLabels(options?: SealOptions): SealResult;
 export function parseArgs(argv: string[]): ParsedSealArgs;
 export function main(argv: string[]): number;

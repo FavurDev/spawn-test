@@ -11,8 +11,11 @@ import {
   DIGEST_FILE_NAME,
   KEY_FILE_NAME,
   REVIEWS_DIR,
+  SEALED_KEY_FORMAT,
   computeSha256,
+  decodeSealedKey,
   drawLabelAssignment,
+  encodeSealedKey,
   sealLabels,
   validateKey,
 } from '../../scripts/seal-labels.mjs';
@@ -57,6 +60,14 @@ function parseKeyFile(text: string): Record<string, unknown> {
     throw new Error('candidate-key.json is not a JSON object');
   }
   return parsed;
+}
+
+function decodeKeyFile(text: string): Record<string, unknown> {
+  const decoded: unknown = decodeSealedKey(parseKeyFile(text));
+  if (!isRecord(decoded)) {
+    throw new Error('decoded key is not a JSON object');
+  }
+  return decoded;
 }
 
 function stringField(record: Record<string, unknown>, name: string): string {
@@ -104,7 +115,7 @@ describe('seal-labels CLI', () => {
     }
   });
 
-  it('writes a four-string-field key whose digest matches key.digest and stdout', () => {
+  it('writes an opaque sealed-key-v1 envelope with no readable mapping and a matching digest', () => {
     // Arrange
     const root = makeTempDir('seal-labels-schema-');
     const { keyPath, digestPath } = keyPaths(root);
@@ -112,9 +123,24 @@ describe('seal-labels CLI', () => {
     // Act
     const cli = runCli(['--root', root]);
     const raw = readFileSync(keyPath, 'utf8');
-    const key = parseKeyFile(raw);
+    const envelope = parseKeyFile(raw);
 
-    // Assert: exactly four string fields.
+    // Assert: the sealed key file text contains neither candidate identifier and
+    // no readable mapping field.
+    expect(raw).not.toContain('candidate-a');
+    expect(raw).not.toContain('candidate-b');
+    expect(raw).not.toContain('labelA');
+    expect(raw).not.toContain('labelB');
+    expect(raw).not.toContain('sealedAtUtc');
+    expect(raw.toLowerCase()).not.toContain('candidate');
+
+    // Assert: the envelope has exactly the format tag and the opaque payload.
+    expect(Object.keys(envelope).sort()).toEqual(['format', 'sealed']);
+    expect(envelope.format).toBe(SEALED_KEY_FORMAT);
+    expect(typeof envelope.sealed).toBe('string');
+
+    // Assert: decoding yields exactly four string fields.
+    const key = decodeKeyFile(raw);
     expect(Object.keys(key).sort()).toEqual(['labelA', 'labelB', 'nonce', 'sealedAtUtc']);
     for (const name of ['labelA', 'labelB', 'sealedAtUtc', 'nonce']) {
       expect(typeof key[name]).toBe('string');
@@ -133,7 +159,7 @@ describe('seal-labels CLI', () => {
     expect(sealedAtUtc.endsWith('Z')).toBe(true);
     expect(Number.isNaN(Date.parse(sealedAtUtc))).toBe(false);
 
-    // The digest matches the exact key-file bytes and the printed digest.
+    // The digest matches the exact sealed-key-file bytes and the printed digest.
     const expectedDigest = computeSha256(readFileSync(keyPath));
     expect(cli.stdout.trim()).toBe(expectedDigest);
     expect(readFileSync(digestPath, 'utf8').trim()).toBe(expectedDigest);
@@ -169,14 +195,37 @@ describe('seal-labels draw and validation', () => {
     // Act
     sealLabels({ root: rootZero, draw: 0 });
     sealLabels({ root: rootOne, draw: 1 });
-    const keyZero = parseKeyFile(readFileSync(keyPaths(rootZero).keyPath, 'utf8'));
-    const keyOne = parseKeyFile(readFileSync(keyPaths(rootOne).keyPath, 'utf8'));
+    const keyZero = decodeKeyFile(readFileSync(keyPaths(rootZero).keyPath, 'utf8'));
+    const keyOne = decodeKeyFile(readFileSync(keyPaths(rootOne).keyPath, 'utf8'));
 
     // Assert
     expect(stringField(keyZero, 'labelA')).toBe('candidate-a');
     expect(stringField(keyZero, 'labelB')).toBe('candidate-b');
     expect(stringField(keyOne, 'labelA')).toBe('candidate-b');
     expect(stringField(keyOne, 'labelB')).toBe('candidate-a');
+  });
+
+  it('sealLabels honors injected draw, timestamp and nonce through the sealed envelope', () => {
+    // Arrange
+    const root = makeTempDir('seal-labels-injected-');
+    const { keyPath, digestPath } = keyPaths(root);
+    const nonceHex = 'b'.repeat(64);
+    const now = '2026-12-15T12:00:00.000Z';
+
+    // Act
+    const result = sealLabels({ root, draw: 1, now, nonceHex });
+    const raw = readFileSync(keyPath, 'utf8');
+    const key = decodeKeyFile(raw);
+
+    // Assert
+    expect(raw).not.toContain('candidate-a');
+    expect(raw).not.toContain('candidate-b');
+    expect(stringField(key, 'labelA')).toBe('candidate-b');
+    expect(stringField(key, 'labelB')).toBe('candidate-a');
+    expect(stringField(key, 'sealedAtUtc')).toBe(now);
+    expect(stringField(key, 'nonce')).toBe(nonceHex);
+    expect(result.digest).toBe(computeSha256(readFileSync(keyPath)));
+    expect(readFileSync(digestPath, 'utf8').trim()).toBe(result.digest);
   });
 
   it('drawLabelAssignment rejects a draw outside {0, 1}', () => {
@@ -199,8 +248,50 @@ describe('seal-labels draw and validation', () => {
     expect(validateKey({ ...valid, nonce: 'A'.repeat(64) })).toBe(false);
     expect(validateKey({ ...valid, labelA: 'candidate-c' })).toBe(false);
     expect(validateKey({ ...valid, extra: 'x' })).toBe(false);
+    expect(validateKey({ ...valid, sealedAtUtc: '2026-12-15T00:00:00.000+02:00' })).toBe(false);
+    expect(validateKey({ ...valid, sealedAtUtc: 'not-a-date' })).toBe(false);
     expect(validateKey({ labelA: 'candidate-a', labelB: 'candidate-b' })).toBe(false);
     expect(validateKey(null)).toBe(false);
     expect(validateKey([])).toBe(false);
+  });
+
+  it('encodeSealedKey and decodeSealedKey round-trip without exposing candidate names', () => {
+    const key = {
+      labelA: 'candidate-b',
+      labelB: 'candidate-a',
+      sealedAtUtc: '2026-12-15T00:00:00.000Z',
+      nonce: 'c'.repeat(64),
+    };
+    const envelope = encodeSealedKey(key);
+    const text = JSON.stringify(envelope);
+    expect(envelope.format).toBe(SEALED_KEY_FORMAT);
+    expect(text).not.toContain('candidate-a');
+    expect(text).not.toContain('candidate-b');
+    expect(decodeSealedKey(envelope)).toEqual(key);
+  });
+
+  it('decodeSealedKey rejects malformed envelopes', () => {
+    const validKey = {
+      labelA: 'candidate-a',
+      labelB: 'candidate-b',
+      sealedAtUtc: '2026-12-15T00:00:00.000Z',
+      nonce: 'a'.repeat(64),
+    };
+    const validEnvelope = encodeSealedKey(validKey);
+    const base64 = (text: string): string => Buffer.from(text, 'utf8').toString('base64');
+
+    expect(() => decodeSealedKey(null)).toThrow();
+    expect(() => decodeSealedKey([])).toThrow();
+    expect(() => decodeSealedKey({})).toThrow();
+    expect(() => decodeSealedKey({ ...validEnvelope, format: 'sealed-key-v2' })).toThrow();
+    expect(() => decodeSealedKey({ ...validEnvelope, extra: 'x' })).toThrow();
+    expect(() => decodeSealedKey({ format: SEALED_KEY_FORMAT, sealed: 'not base64!' })).toThrow();
+    expect(() => decodeSealedKey({ format: SEALED_KEY_FORMAT, sealed: base64('not json') })).toThrow();
+    expect(() =>
+      decodeSealedKey({
+        format: SEALED_KEY_FORMAT,
+        sealed: base64(JSON.stringify({ labelA: 'candidate-a' })),
+      }),
+    ).toThrow();
   });
 });

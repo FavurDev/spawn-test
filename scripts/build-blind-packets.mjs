@@ -2,8 +2,9 @@
 /**
  * Blind-packet construction.
  *
- * Reads `discovery/reviews/candidate-key.json` in-process (the mapping is never
- * printed), then builds `discovery/reviews/label-A/` and `discovery/reviews/label-B/`.
+ * Reads the opaque `sealed-key-v1` envelope in `discovery/reviews/candidate-key.json`
+ * and decodes it in-process (the mapping is never printed), then builds
+ * `discovery/reviews/label-A/` and `discovery/reviews/label-B/`.
  * Each packet holds only:
  *   - `module-set.json`      the runtime module set reference (entry + file list)
  *   - `modules/*.ts`         the runtime module files, comments stripped and
@@ -17,15 +18,20 @@
  * any candidate-name token or provenance field remains; the failure message
  * names only the label and file, never the matched token.
  *
+ * File-name alias note: the Sprint 2 plan names
+ * `discovery/reviews/ab-key.sealed.json` and `discovery/reviews/blind-ruling.md`;
+ * this implementation uses the candidate brief's Decision Values names
+ * `discovery/reviews/candidate-key.json` and `discovery/reviews/ruling.md`.
+ *
  * Usage:
  *   node scripts/build-blind-packets.mjs [--root <path>] [--help]
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-import { KEY_FILE_NAME, REVIEWS_DIR, validateKey } from './seal-labels.mjs';
+import { KEY_FILE_NAME, REVIEWS_DIR, decodeSealedKey } from './seal-labels.mjs';
 
 /** Repository-relative directory holding the candidate module sets. */
 export const MODULE_SOURCE_DIR = 'src/systems';
@@ -158,17 +164,43 @@ export function stripComments(source) {
   return out;
 }
 
-/** Rewrite repository-relative import paths and the fixture path to packet-relative references. */
+/** Virtual directory the candidate module set is normalized against when rewriting imports. */
+const CANDIDATE_SOURCE_PREFIX = 'src/systems/candidate';
+
+/**
+ * Rewrite repository-relative import paths and the fixture path to packet-relative references.
+ *
+ * Any relative specifier that escapes the candidate directory (`../…`) is
+ * POSIX-normalized against `src/systems/candidate` (e.g. `../../core/index.js`
+ * becomes `src/core/index.js`, `../index.js` becomes `src/systems/index.js`).
+ * `./…` specifiers stay packet-relative.
+ */
 export function rewriteReferences(source) {
-  return source
-    .replaceAll("from '../../core/index.js'", "from 'src/core/index.js'")
-    .replaceAll("from '../index.js'", "from 'src/systems/index.js'")
+  const rewritten = source.replace(
+    /(\bfrom\s+)(['"])(\.\.?\/[^'"]*)\2/g,
+    (match, lead, quote, specifier) => {
+      if (specifier.startsWith('./')) {
+        return match;
+      }
+      const normalized = posix.normalize(posix.join(CANDIDATE_SOURCE_PREFIX, specifier));
+      return `${lead}${quote}${normalized}${quote}`;
+    },
+  );
+  return rewritten
     .replaceAll('discovery/replays/candidate-a-001.json', 'fixture.json')
     .replaceAll('discovery/replays/candidate-b-001.json', 'fixture.json');
 }
 
+const CANDIDATE_A_FAMILY = /CANDIDATE_A|CandidateA|candidateA|candidate-a|Candidate A|candidate A/;
+const CANDIDATE_B_FAMILY = /CANDIDATE_B|CandidateB|candidateB|candidate-b|Candidate B|candidate B/;
+
 /** Replace every candidate identifier token with the assigned neutral label token. */
 export function neutralize(source, label) {
+  const hasA = CANDIDATE_A_FAMILY.test(source);
+  const hasB = CANDIDATE_B_FAMILY.test(source);
+  if (hasA && hasB) {
+    throw new Error('ambiguous packet: both candidate identifier families are present');
+  }
   const upper = label;
   const lower = label.toLowerCase();
   const pairs = [
@@ -216,7 +248,9 @@ export function extractCueKinds(constantsSource, candidateId) {
     throw new Error('cue vocabulary not found in the constants module');
   }
   const body = match[1] ?? '';
-  const kinds = [...body.matchAll(/'([^']+)'/g)].map((entry) => entry[1]);
+  const kinds = [...body.matchAll(/'([^']+)'|"([^"]+)"/g)]
+    .map((entry) => entry[1] ?? entry[2] ?? '')
+    .filter((kind) => kind !== '');
   if (kinds.length === 0) {
     throw new Error('cue vocabulary is empty');
   }
@@ -396,10 +430,7 @@ export function main(argv) {
     if (!existsSync(keyPath)) {
       throw new Error('sealed key not found; run scripts/seal-labels.mjs first');
     }
-    const key = JSON.parse(readFileSync(keyPath, 'utf8'));
-    if (!validateKey(key)) {
-      throw new Error('sealed key is malformed');
-    }
+    const key = decodeSealedKey(JSON.parse(readFileSync(keyPath, 'utf8')));
     const assignments = [
       { label: 'A', candidateId: key.labelA },
       { label: 'B', candidateId: key.labelB },

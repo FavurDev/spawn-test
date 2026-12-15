@@ -2,15 +2,25 @@
 /**
  * Key reveal after the ruling lock.
  *
- * Refuses to reveal until both lock conditions hold:
+ * Refuses to reveal until every lock condition holds:
  *   1. `discovery/reviews/ruling.lock` equals the SHA-256 of the pre-reveal
  *      `discovery/reviews/ruling.md` content (everything before the
- *      `## Revealed Key` heading);
- *   2. a git commit exists whose message contains that lock digest.
+ *      line-anchored `## Revealed Key` heading);
+ *   2. a git commit exists whose message contains that lock digest as a full
+ *      64-hex token (the ruling is gitignored, so the commit message is the
+ *      lock record);
+ *   3. `discovery/reviews/key.digest` equals the SHA-256 of the exact
+ *      `discovery/reviews/candidate-key.json` bytes.
  *
- * Only then is `discovery/reviews/candidate-key.json` opened, the revealed-key
- * section appended to `ruling.md`, and `discovery/reviews/ab-key.revealed.json`
- * written with the mapping, the lock digest, the lock commit and the reviewer.
+ * Only then is the opaque `sealed-key-v1` envelope in `candidate-key.json`
+ * decoded, the revealed-key section appended to `ruling.md`, and
+ * `discovery/reviews/ab-key.revealed.json` written with the mapping, the lock
+ * digest, the lock commit and the reviewer.
+ *
+ * File-name alias note: the Sprint 2 plan names
+ * `discovery/reviews/ab-key.sealed.json` and `discovery/reviews/blind-ruling.md`;
+ * this implementation uses the candidate brief's Decision Values names
+ * `discovery/reviews/candidate-key.json` and `discovery/reviews/ruling.md`.
  *
  * Usage:
  *   node scripts/reveal-key.mjs [--root <path>] [--reviewer <name>] [--help]
@@ -21,7 +31,13 @@ import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-import { KEY_FILE_NAME, REVIEWS_DIR, computeSha256, validateKey } from './seal-labels.mjs';
+import {
+  DIGEST_FILE_NAME,
+  KEY_FILE_NAME,
+  REVIEWS_DIR,
+  computeSha256,
+  decodeSealedKey,
+} from './seal-labels.mjs';
 
 /** File name of the locked review ruling. */
 export const RULING_FILE_NAME = 'ruling.md';
@@ -58,14 +74,21 @@ export function resolveRepoRoot() {
   return resolve(dirname(fileURLToPath(import.meta.url)), '..');
 }
 
+/** Line-anchored heading that starts the revealed-key section. */
+const REVEALED_HEADING_PATTERN = /^## Revealed Key[ 	]*$/m;
+
 /** Return the pre-reveal portion of the ruling text (everything before the revealed heading). */
 export function readLockedPrefix(rulingText) {
-  const index = rulingText.indexOf(REVEALED_HEADING);
-  return index === -1 ? rulingText : rulingText.slice(0, index);
+  const match = REVEALED_HEADING_PATTERN.exec(rulingText);
+  return match === null ? rulingText : rulingText.slice(0, match.index);
 }
 
-/** Find the commit whose message contains `digest`, or null when none does. */
+/** Find the commit whose message contains `digest` as a full 64-hex token, or null. */
 export function findLockCommit(root, digest) {
+  if (!/^[0-9a-f]{64}$/.test(digest)) {
+    return null;
+  }
+  const tokenPattern = new RegExp(`(?<![0-9a-f])${digest}(?![0-9a-f])`);
   const output = execFileSync('git', ['-C', root, 'log', '--format=%H%x1f%B%x1e'], {
     encoding: 'utf8',
   });
@@ -80,7 +103,7 @@ export function findLockCommit(root, digest) {
     }
     const hash = trimmed.slice(0, separator).trim();
     const body = trimmed.slice(separator + 1);
-    if (body.includes(digest)) {
+    if (tokenPattern.test(body)) {
       return hash;
     }
   }
@@ -108,7 +131,29 @@ export function verifyLock(root) {
   if (lockCommit === null) {
     throw new Error('no commit message contains the ruling lock digest');
   }
-  return { rulingPath, lockPath, rulingText, prefix, digest: expected, lockCommit };
+  const keyPath = resolve(root, REVIEWS_DIR, KEY_FILE_NAME);
+  const keyDigestPath = resolve(root, REVIEWS_DIR, DIGEST_FILE_NAME);
+  if (!existsSync(keyPath)) {
+    throw new Error(`sealed key not found: ${keyPath}`);
+  }
+  if (!existsSync(keyDigestPath)) {
+    throw new Error(`key digest not found: ${keyDigestPath}`);
+  }
+  const keyDigest = computeSha256(readFileSync(keyPath));
+  const recordedKeyDigest = readFileSync(keyDigestPath, 'utf8').trim();
+  if (keyDigest !== recordedKeyDigest) {
+    throw new Error('key.digest does not match the sealed key file bytes');
+  }
+  return {
+    rulingPath,
+    lockPath,
+    rulingText,
+    prefix,
+    digest: expected,
+    lockCommit,
+    keyPath,
+    keyDigest,
+  };
 }
 
 /** Reveal the mapping after the lock is verified, appending the revealed-key section. */
@@ -116,14 +161,8 @@ export function revealKey(options = {}) {
   const root = resolve(options.root ?? resolveRepoRoot());
   const reviewer = options.reviewer ?? DEFAULT_REVIEWER;
   const verified = verifyLock(root);
-  const keyPath = resolve(root, REVIEWS_DIR, KEY_FILE_NAME);
-  if (!existsSync(keyPath)) {
-    throw new Error(`sealed key not found: ${keyPath}`);
-  }
-  const key = JSON.parse(readFileSync(keyPath, 'utf8'));
-  if (!validateKey(key)) {
-    throw new Error('sealed key is malformed');
-  }
+  const envelope = JSON.parse(readFileSync(verified.keyPath, 'utf8'));
+  const key = decodeSealedKey(envelope);
   const revealedAtUtc = options.now ?? new Date().toISOString();
   const revealed = {
     labelA: key.labelA,
@@ -146,7 +185,7 @@ export function revealKey(options = {}) {
     `Reviewer: ${reviewer}.`,
     '',
   ].join('\n');
-  const alreadyRevealed = verified.rulingText.includes(REVEALED_HEADING);
+  const alreadyRevealed = REVEALED_HEADING_PATTERN.test(verified.rulingText);
   const nextText = alreadyRevealed ? verified.rulingText : `${verified.rulingText}${section}`;
   writeFileSync(verified.rulingPath, nextText, 'utf8');
   const revealedPath = resolve(root, REVIEWS_DIR, REVEALED_FILE_NAME);

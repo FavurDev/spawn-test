@@ -4,13 +4,21 @@
  *
  * Assigns the neutral labels 'A' and 'B' to the two candidates by a fair
  * CSPRNG draw (one unbiased bit from `crypto.randomInt(0, 2)`), writes
- * `discovery/reviews/candidate-key.json` with exactly four string fields
- * (`labelA`, `labelB`, `sealedAtUtc`, `nonce`), computes the SHA-256 digest of
- * that file's exact bytes, writes the digest to `discovery/reviews/key.digest`,
- * and prints ONLY the digest.
+ * `discovery/reviews/candidate-key.json` as an opaque `sealed-key-v1` envelope
+ * whose `sealed` field is the base64 of the four-field key JSON (`labelA`,
+ * `labelB`, `sealedAtUtc`, `nonce`), computes the SHA-256 digest of that file's
+ * exact bytes, writes the digest to `discovery/reviews/key.digest`, and prints
+ * ONLY the digest.
  *
- * The mapping is never printed: stdout carries the 64-character hex digest and
- * nothing else. An existing sealed key is never overwritten.
+ * The sealed key file contains no readable label-to-candidate mapping: the
+ * base64 alphabet has no '-', so neither candidate identifier appears in the
+ * file text. The mapping is never printed: stdout carries the 64-character hex
+ * digest and nothing else. An existing sealed key is never overwritten.
+ *
+ * File-name alias note: the Sprint 2 plan names
+ * `discovery/reviews/ab-key.sealed.json` and `discovery/reviews/blind-ruling.md`;
+ * this implementation uses the candidate brief's Decision Values names
+ * `discovery/reviews/candidate-key.json` and `discovery/reviews/ruling.md`.
  *
  * Usage:
  *   node scripts/seal-labels.mjs [--root <path>] [--help]
@@ -35,6 +43,9 @@ export const KEY_FILE_NAME = 'candidate-key.json';
 
 /** File name of the SHA-256 digest of the sealed key file. */
 export const DIGEST_FILE_NAME = 'key.digest';
+
+/** Envelope format tag of the opaque sealed key file. */
+export const SEALED_KEY_FORMAT = 'sealed-key-v1';
 
 /** Nonce length in random bytes (64 lowercase hex characters). */
 export const NONCE_BYTES = 32;
@@ -102,8 +113,12 @@ export function buildKey(options = {}) {
   const { labelA, labelB } = drawLabelAssignment(draw);
   const sealedAtUtc = options.now ?? new Date().toISOString();
   const nonce = options.nonceHex ?? randomBytes(NONCE_BYTES).toString('hex');
-  if (typeof sealedAtUtc !== 'string' || Number.isNaN(Date.parse(sealedAtUtc))) {
-    throw new RangeError('sealedAtUtc must be an ISO-8601 timestamp string');
+  if (
+    typeof sealedAtUtc !== 'string' ||
+    Number.isNaN(Date.parse(sealedAtUtc)) ||
+    !sealedAtUtc.endsWith('Z')
+  ) {
+    throw new RangeError('sealedAtUtc must be an ISO-8601 UTC timestamp ending in Z');
   }
   if (typeof nonce !== 'string' || !NONCE_PATTERN.test(nonce)) {
     throw new RangeError('nonce must be at least 32 lowercase hex characters');
@@ -142,7 +157,54 @@ export function validateKey(value) {
   if (!NONCE_PATTERN.test(nonce)) {
     return false;
   }
+  if (!sealedAtUtc.endsWith('Z')) {
+    return false;
+  }
   return !Number.isNaN(Date.parse(sealedAtUtc));
+}
+
+/** Encode a validated key into the opaque sealed-key-v1 envelope. */
+export function encodeSealedKey(key) {
+  if (!validateKey(key)) {
+    throw new RangeError('cannot seal a malformed key');
+  }
+  const sealed = Buffer.from(JSON.stringify(key), 'utf8').toString('base64');
+  return { format: SEALED_KEY_FORMAT, sealed };
+}
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/** Decode a sealed-key-v1 envelope back to the four-field key; throws when malformed. */
+export function decodeSealedKey(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('sealed key envelope is not an object');
+  }
+  const keys = Object.keys(value).sort();
+  if (keys.length !== 2 || keys[0] !== 'format' || keys[1] !== 'sealed') {
+    throw new Error('sealed key envelope must have exactly format and sealed fields');
+  }
+  const { format, sealed } = value;
+  if (format !== SEALED_KEY_FORMAT) {
+    throw new Error('sealed key envelope has an unsupported format');
+  }
+  if (
+    typeof sealed !== 'string' ||
+    sealed.length === 0 ||
+    sealed.length % 4 !== 0 ||
+    !BASE64_PATTERN.test(sealed)
+  ) {
+    throw new Error('sealed key payload is not valid base64');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(Buffer.from(sealed, 'base64').toString('utf8'));
+  } catch {
+    throw new Error('sealed key payload is not valid JSON');
+  }
+  if (!validateKey(parsed)) {
+    throw new Error('sealed key payload is malformed');
+  }
+  return parsed;
 }
 
 /**
@@ -160,10 +222,18 @@ export function sealLabels(options = {}) {
     throw new SealExistsError(`sealed key already exists: ${keyPath}`);
   }
   const key = buildKey(options);
-  const keyText = `${JSON.stringify(key, null, 2)}\n`;
+  const envelope = encodeSealedKey(key);
+  const keyText = `${JSON.stringify(envelope, null, 2)}\n`;
   const digest = computeSha256(Buffer.from(keyText, 'utf8'));
   mkdirSync(reviewsDir, { recursive: true });
-  writeFileSync(keyPath, keyText, 'utf8');
+  try {
+    writeFileSync(keyPath, keyText, { encoding: 'utf8', flag: 'wx' });
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'EEXIST') {
+      throw new SealExistsError(`sealed key already exists: ${keyPath}`);
+    }
+    throw error;
+  }
   writeFileSync(digestPath, `${digest}\n`, 'utf8');
   return { digest, keyPath, digestPath };
 }
